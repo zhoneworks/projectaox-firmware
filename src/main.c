@@ -1,6 +1,7 @@
-#include <zephyr/kernel.h>
+#include "app_control.h"
 
 int main(void)
 {
-        return 0;
+  app_start();
+  return 0;
 }

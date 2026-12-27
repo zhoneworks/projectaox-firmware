@@ -1,0 +1,24 @@
+/* For more help, browse the devicetree documentation at https://docs.zephyrproject.org/latest/build/dts/index.html
+ * You can also visit the nRF DeviceTree extension documentation at https://docs.nordicsemi.com/bundle/nrf-connect-vscode/page/guides/ncs_configure_app.html#devicetree-support-in-the-extension
+ */
+
+&pdm0 {
+	status = "okay";
+};
+
+&{/msm261d3526hicpm-c-en} {
+	regulator-always-on;
+};
+
+&p25q16h {
+	partitions {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "fixed-partitions";
+
+		audio_partition: partition@0 {
+			reg = <0x0 0x200000>;
+			label = "audio-storage";
+		};
+	};
+};

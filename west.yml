@@ -1,0 +1,18 @@
+manifest:
+  self:
+    path: application
+  remotes:
+    - name: nrf
+      url-base: https://github.com/nrfconnect
+  projects:
+    - name: sdk-nrf
+      remote: nrf
+      path: nrf
+      revision: v3.4.3
+      import:
+        path-prefix: external
+      clone-depth: 1
+    - name: libfvad
+      url: https://github.com/dpirch/libfvad.git
+      revision: 532ab666c20d3cfda38bca63abbb0f152706c369
+      path: external/libfvad

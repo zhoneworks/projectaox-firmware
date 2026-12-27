@@ -1,0 +1,39 @@
+{
+    "version": 2,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 20
+    },
+    "configurePresets": [
+        {
+            "name": "build_debug",
+            "displayName": "Build for XIAO BLE Sense",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build_debug",
+            "cacheVariables": {
+                "BOARD": "xiao_ble/nrf52840/sense",
+                "EXTRA_CONF_FILE": "debug.conf",
+                "CONF_FILE": "prj.conf",
+                "DTC_OVERLAY_FILE": "xiao_ble_nrf52840_sense.overlay",
+                "DEBUG_THREAD_INFO": true,
+                "CONFIG_DEBUG_OPTIMIZATIONS": true,
+                "CONFIG_DEBUG_THREAD_INFO": true,
+                "application_DEBUG_THREAD_INFO": true
+            }
+        },
+        {
+            "name": "build_release",
+            "displayName": "Build for XIAO BLE Sense",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build_release",
+            "cacheVariables": {
+                "BOARD": "xiao_ble/nrf52840/sense",
+                "CONF_FILE": "prj.conf",
+                "DTC_OVERLAY_FILE": "xiao_ble_nrf52840_sense.overlay",
+                "DEBUG_THREAD_INFO": false,
+                "CONFIG_SIZE_OPTIMIZATIONS": true,
+                "application_DEBUG_THREAD_INFO": false
+            }
+        }
+    ]
+}
