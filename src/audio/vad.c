@@ -21,6 +21,12 @@ int vad_init(void)
         fvad_free(vad);
         return -EINVAL;
     }
+    ret = fvad_set_mode(vad, 2);
+    if (ret < 0)
+    {
+        fvad_free(vad);
+        return -EINVAL;
+    }
     vad_inst = vad;
     return 0;
 }

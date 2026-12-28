@@ -1,5 +1,5 @@
 #include "gatt_services.h"
-#include "owner.h"
+#include "pairing_button.h"
 
 #include "app_control.h"
 #include "audio_sync.h"
@@ -21,7 +21,7 @@ K_MSGQ_DEFINE(listen_requests, sizeof(struct listen_request), 1, 4);
 static ssize_t write_listening(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   if (offset != 0) {
@@ -45,7 +45,7 @@ static ssize_t write_listening(struct bt_conn *conn, const struct bt_gatt_attr *
 static ssize_t write_sync(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                           const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   if (offset != 0) {
@@ -100,7 +100,7 @@ bool gatt_recording_sync_ready(struct bt_conn *conn)
 {
   const struct bt_gatt_attr *event = find_sync_attribute(PROJECTAOX_SYNC_EVENT);
   const struct bt_gatt_attr *data = find_sync_attribute(PROJECTAOX_SYNC_DATA);
-  return owner_is_authorized(conn) && event != NULL && data != NULL &&
+  return pairing_button_is_authorized(conn) && event != NULL && data != NULL &&
          bt_gatt_is_subscribed(conn, event, BT_GATT_CCC_NOTIFY) &&
          bt_gatt_is_subscribed(conn, data, BT_GATT_CCC_NOTIFY);
 }
@@ -109,7 +109,9 @@ int gatt_recording_notify_sync(struct bt_conn *conn, const struct bt_uuid *uuid,
                                const void *data, uint16_t length)
 {
   const struct bt_gatt_attr *attr = find_sync_attribute(uuid);
-  if (attr == NULL || (conn != NULL && !bt_gatt_is_subscribed(conn, attr, BT_GATT_CCC_NOTIFY))) {
+  if (attr == NULL ||
+      (conn != NULL && (!pairing_button_is_authorized(conn) ||
+                        !bt_gatt_is_subscribed(conn, attr, BT_GATT_CCC_NOTIFY)))) {
     return -ENOTCONN;
   }
   return bt_gatt_notify(conn, attr, data, length);
@@ -120,7 +122,7 @@ static void listen_worker(void *p1, void *p2, void *p3)
   struct listen_request request;
   while (true) {
     k_msgq_get(&listen_requests, &request, K_FOREVER);
-    int ret = owner_is_authorized(request.conn) ? app_set_listening(request.enable != 0) : -EACCES;
+    int ret = pairing_button_is_authorized(request.conn) ? app_set_listening(request.enable != 0) : -EACCES;
     uint8_t result[5] = {request.enable};
     sys_put_le32((uint32_t)ret, result + 1);
     bt_gatt_notify_uuid(request.conn, PROJECTAOX_UUID(0x61d5e843), projectaox_recording.attrs,

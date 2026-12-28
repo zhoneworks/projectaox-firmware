@@ -1,5 +1,5 @@
 #include "gatt_services.h"
-#include "owner.h"
+#include "pairing_button.h"
 #include "ble_peripheral.h"
 #include "indicators.h"
 
@@ -138,7 +138,7 @@ static struct preferences preferences_snapshot(void)
 static ssize_t read_auto_listen(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                 void *buf, uint16_t len, uint16_t offset)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   uint8_t value = preferences_snapshot().auto_listen;
@@ -148,7 +148,7 @@ static ssize_t read_auto_listen(struct bt_conn *conn, const struct bt_gatt_attr 
 static ssize_t read_device_name(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                 void *buf, uint16_t len, uint16_t offset)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   struct preferences saved = preferences_snapshot();
@@ -158,7 +158,7 @@ static ssize_t read_device_name(struct bt_conn *conn, const struct bt_gatt_attr 
 static ssize_t read_indicators(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                void *buf, uint16_t len, uint16_t offset)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   uint8_t value = preferences_snapshot().indicators;
@@ -197,7 +197,7 @@ static int save_preferences(const struct preferences *next)
 static ssize_t write_auto_listen(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                  const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   int ret = validate_switch_write(buf, len, offset);
@@ -217,7 +217,7 @@ static ssize_t write_auto_listen(struct bt_conn *conn, const struct bt_gatt_attr
 static ssize_t write_device_name(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                  const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   if (offset != 0) {
@@ -246,7 +246,7 @@ static ssize_t write_device_name(struct bt_conn *conn, const struct bt_gatt_attr
 static ssize_t write_indicators(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
-  if (!owner_is_authorized(conn)) {
+  if (!pairing_button_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   int ret = validate_switch_write(buf, len, offset);

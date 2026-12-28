@@ -7,8 +7,8 @@
 /* At 16 kHz mono, a 20 ms capture frame contains 320 samples. */
 #define FRAME_SAMPLES 320
 #define PRE_ROLL_FRAMES 25
-#define START_VOICE_FRAMES 3
-#define END_SILENCE_FRAMES 25
+#define START_VOICE_FRAMES 10
+#define END_SILENCE_FRAMES 400 /* Eight seconds at 20 ms per frame. */
 
 static int16_t pre_roll[PRE_ROLL_FRAMES][FRAME_SAMPLES];
 static size_t write_index;

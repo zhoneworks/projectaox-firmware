@@ -21,8 +21,9 @@ LOG_MODULE_REGISTER(audio_storage);
 #define BUFFER_SIZE 4096
 #define PAYLOAD_LIMIT 4000
 #define LEGACY_HEADER_SIZE 8
-#define HEADER_SIZE 24
-#define RECORD_VERSION 2
+#define SEGMENT_HEADER_SIZE 24
+#define HEADER_SIZE 48
+#define RECORD_VERSION 3
 #define ACK_KEY "aox_sync/ack"
 #define RECORD_BEGIN BIT(0)
 #define RECORD_END BIT(1)
@@ -51,7 +52,8 @@ static atomic_t initialized;
 static atomic_t audio_loss;
 static atomic_t high_water;
 static uint64_t segment_id;
-static uint32_t segment_crc;
+static uint64_t boot_id;
+static uint64_t segment_start_ms;
 static uint32_t queued_payload_bytes;
 K_MUTEX_DEFINE(flash_lock);
 
@@ -74,6 +76,10 @@ static struct fcb_entry ack_entry;
 static struct stored_segment selected;
 static struct fcb_entry read_entry;
 static uint32_t read_entry_offset;
+static uint8_t volatile_payload[PAYLOAD_LIMIT];
+static struct audio_storage_segment volatile_block;
+static uint64_t volatile_ack_id;
+static uint32_t volatile_ack_crc;
 
 static void clear_selection(void)
 {
@@ -82,7 +88,6 @@ static void clear_selection(void)
   read_entry_offset = 0;
 }
 static size_t missing_blocks;
-static atomic_t storage_error;
 
 static void update_high_water(void)
 {
@@ -98,7 +103,7 @@ static void update_high_water(void)
   }
 }
 
-static int commit_record(const struct pending_record *record)
+static int commit_record_once(const struct pending_record *record)
 {
   struct fcb_entry entry;
   int ret = fcb_append(&audio_fcb, record->length, &entry);
@@ -123,7 +128,32 @@ static int commit_record(const struct pending_record *record)
   }
   ret = flash_area_write(audio_fcb.fap, FCB_ENTRY_FA_DATA_OFF(entry),
                          record->data, record->length);
-  return ret == 0 ? fcb_append_finish(&audio_fcb, &entry) : ret;
+  if (ret != 0) {
+    return ret;
+  }
+
+  uint8_t readback[256] __aligned(4);
+  for (size_t offset = 0; offset < record->length; offset += sizeof(readback)) {
+    size_t count = MIN(sizeof(readback), record->length - offset);
+    ret = flash_area_read(audio_fcb.fap, FCB_ENTRY_FA_DATA_OFF(entry) + offset,
+                          readback, count);
+    if (ret != 0) {
+      return ret;
+    }
+    if (memcmp(record->data + offset, readback, count) != 0) {
+      LOG_WRN("Audio record verification failed at flash offset 0x%lx",
+              (unsigned long)(FCB_ENTRY_FA_DATA_OFF(entry) + offset));
+      return -EBADMSG;
+    }
+  }
+  return fcb_append_finish(&audio_fcb, &entry);
+}
+
+static int commit_record(const struct pending_record *record)
+{
+  int ret = commit_record_once(record);
+  /* A failed verification leaves the first entry uncommitted. */
+  return ret == -EBADMSG ? commit_record_once(record) : ret;
 }
 
 static void storage_thread(void *p1, void *p2, void *p3)
@@ -135,21 +165,37 @@ static void storage_thread(void *p1, void *p2, void *p3)
 
   while (true) {
     k_msgq_get(&storage_queue, &record, K_FOREVER);
-    if (atomic_get(&storage_error) == 0) {
-      k_mutex_lock(&flash_lock, K_FOREVER);
-      int ret = commit_record(&record);
-      if (ret == 0) {
-        update_high_water();
+    k_mutex_lock(&flash_lock, K_FOREVER);
+    int ret = commit_record(&record);
+    if (ret == 0) {
+      update_high_water();
+    }
+    if (ret != 0) {
+      if (volatile_block.id == 0) {
+        volatile_block = (struct audio_storage_segment){
+          .id = sys_get_le64(record.data + 24),
+          .segment_id = sys_get_le64(record.data + 8),
+          .boot_id = sys_get_le64(record.data + 32),
+          .segment_start_ms = sys_get_le64(record.data + 40),
+          .segment_offset = sys_get_le32(record.data + 20),
+          .length = sys_get_le16(record.data + 2),
+          .crc = sys_get_le32(record.data + 16),
+          .missing_blocks = sys_get_le32(record.data + 4),
+          .flags = record.data[0] | AUDIO_STORAGE_FLAG_VOLATILE,
+        };
+        memcpy(volatile_payload, record.data + HEADER_SIZE, volatile_block.length);
+      } else {
+        atomic_set(&audio_loss, 1);
       }
-      k_mutex_unlock(&flash_lock);
-      if (ret != 0) {
-        atomic_set(&storage_error, ret);
-        LOG_ERR("Audio storage write failed: %d", ret);
-      } else if (record.data[0] & RECORD_END) {
-        audio_sync_signal_pending();
-        LOG_INF("Audio segment committed, %u missing blocks",
-                sys_get_le32(record.data + 4));
-      }
+    }
+    k_mutex_unlock(&flash_lock);
+    if (ret != 0) {
+      audio_sync_signal_pending();
+      LOG_ERR("Audio storage write failed: %d", ret);
+    } else if (record.data[0] & RECORD_END) {
+      audio_sync_signal_pending();
+      LOG_INF("Audio segment committed, %u missing blocks",
+              sys_get_le32(record.data + 4));
     }
     k_mem_slab_free(&write_buffers, record.data);
   }
@@ -159,12 +205,11 @@ K_THREAD_DEFINE(storage_tid, 2048, storage_thread, NULL, NULL, NULL, 7, 0, 0);
 
 static int acquire_buffer(void)
 {
-  int ret = atomic_get(&storage_error);
-  if (ret != 0 || buffer != NULL) {
-    return ret;
+  if (buffer != NULL) {
+    return 0;
   }
   void *block;
-  ret = k_mem_slab_alloc(&write_buffers, &block, K_MSEC(40));
+  int ret = k_mem_slab_alloc(&write_buffers, &block, K_MSEC(40));
   if (ret == 0) {
     buffer = block;
   }
@@ -173,14 +218,17 @@ static int acquire_buffer(void)
 
 static void queue_record(uint8_t flags, size_t dropped_blocks)
 {
-  /* Final records also store the CRC32 of the complete encoded payload. */
+  /* Each record carries everything needed to sync it after sector rotation. */
   buffer[0] = first_record | flags;
   buffer[1] = RECORD_VERSION;
   sys_put_le16(payload_length, buffer + 2);
   sys_put_le32(dropped_blocks, buffer + 4);
   sys_put_le64(segment_id, buffer + 8);
-  sys_put_le32((flags & RECORD_END) != 0 ? segment_crc : 0, buffer + 16);
+  sys_put_le32(crc32_ieee(buffer + HEADER_SIZE, payload_length), buffer + 16);
   sys_put_le32(queued_payload_bytes, buffer + 20);
+  sys_put_le64(sys_rand64_get() | BIT64(63), buffer + 24);
+  sys_put_le64(boot_id, buffer + 32);
+  sys_put_le64(segment_start_ms, buffer + 40);
   queued_payload_bytes += payload_length;
   const struct pending_record record = {
     .data = buffer,
@@ -218,16 +266,24 @@ static int initialize_storage_locked(void)
   return ret;
 }
 
-int audio_storage_format(void)
+int audio_storage_flush(void)
 {
   /* The caller has stopped and drained the only producer. */
   while (k_mem_slab_num_used_get(&write_buffers) != 0) {
     k_sleep(K_MSEC(5));
   }
+  return 0;
+}
+
+int audio_storage_format(void)
+{
+  (void)audio_storage_flush();
 
   k_mutex_lock(&flash_lock, K_FOREVER);
   atomic_clear(&initialized);
   clear_selection();
+  volatile_block.id = 0;
+  volatile_ack_id = 0;
   ack_entry = (struct fcb_entry){0};
   if (audio_fcb.fap != NULL) {
     flash_area_close(audio_fcb.fap);
@@ -240,7 +296,6 @@ int audio_storage_format(void)
     flash_area_close(area);
   }
   if (ret == 0) {
-    atomic_clear(&storage_error);
     atomic_clear(&audio_loss);
     atomic_clear(&high_water);
     /* Erase the previous format epoch checkpoint from internal settings. */
@@ -263,16 +318,12 @@ int audio_storage_begin(void)
   if (!atomic_get(&initialized)) {
     return -ENODEV;
   }
-  int ret = atomic_get(&storage_error);
-  if (ret != 0) {
-    return ret;
-  }
   if (segment_open) {
     return -EBUSY;
   }
   segment_open = true;
   segment_id = sys_rand64_get() | BIT64(63);
-  segment_crc = 0;
+  segment_start_ms = k_uptime_get();
   queued_payload_bytes = 0;
   first_record = RECORD_BEGIN;
   missing_blocks = 0;
@@ -294,7 +345,6 @@ int audio_storage_write(const uint8_t *data, size_t length)
   }
   memcpy(buffer + HEADER_SIZE + payload_length, data, length);
   payload_length += length;
-  segment_crc = crc32_ieee_update(segment_crc, data, length);
   return 0;
 }
 
@@ -331,6 +381,8 @@ static int load_header(const struct fcb_entry *entry, uint8_t header[HEADER_SIZE
   }
   if (header[1] == RECORD_VERSION) {
     *header_length = HEADER_SIZE;
+  } else if (header[1] == 2) {
+    *header_length = SEGMENT_HEADER_SIZE;
   } else if (header[1] == 0) {
     *header_length = LEGACY_HEADER_SIZE;
   } else {
@@ -342,9 +394,9 @@ static int load_header(const struct fcb_entry *entry, uint8_t header[HEADER_SIZE
       (header[0] & ~(RECORD_BEGIN | RECORD_END)) != 0) {
     return -EBADMSG;
   }
-  if (*header_length == HEADER_SIZE) {
+  if (*header_length > LEGACY_HEADER_SIZE) {
     return flash_area_read(audio_fcb.fap, entry_offset(entry) + LEGACY_HEADER_SIZE,
-                           header + LEGACY_HEADER_SIZE, HEADER_SIZE - LEGACY_HEADER_SIZE);
+                           header + LEGACY_HEADER_SIZE, *header_length - LEGACY_HEADER_SIZE);
   }
   return 0;
 }
@@ -374,6 +426,9 @@ static int record_tag(const struct fcb_entry *entry, uint32_t *tag)
 int audio_storage_init(void)
 {
   k_mutex_lock(&flash_lock, K_FOREVER);
+  if (boot_id == 0) {
+    boot_id = sys_rand64_get() | BIT64(63);
+  }
   int ret = initialize_storage_locked();
   if (ret == 0) {
     uint8_t saved[20];
@@ -405,7 +460,17 @@ int audio_storage_init(void)
   return ret;
 }
 
-/* Scan the log in insertion order. A truncated or uncommitted segment is skipped. */
+uint64_t audio_storage_boot_id(void)
+{
+  k_mutex_lock(&flash_lock, K_FOREVER);
+  uint64_t id = boot_id;
+  k_mutex_unlock(&flash_lock);
+  return id;
+}
+
+static int complete_metadata(struct stored_segment *segment);
+
+/* Scan the log in insertion order, skipping incomplete or damaged segments. */
 static int find_segment(uint64_t id, uint64_t after, struct stored_segment *segment)
 {
   struct fcb_entry entry = ack_entry;
@@ -425,7 +490,42 @@ static int find_segment(uint64_t id, uint64_t after, struct stored_segment *segm
       return ret;
     }
 
-    uint64_t stored_id = header_length == HEADER_SIZE ? sys_get_le64(header + 8) : 0;
+    if (header_length == HEADER_SIZE) {
+      candidate = (struct stored_segment){.first = entry, .last = entry};
+      candidate.info = (struct audio_storage_segment){
+        .id = sys_get_le64(header + 24),
+        .segment_id = sys_get_le64(header + 8),
+        .segment_offset = sys_get_le32(header + 20),
+        .boot_id = sys_get_le64(header + 32),
+        .segment_start_ms = sys_get_le64(header + 40),
+        .flags = header[0],
+        .length = payload,
+        .crc = sys_get_le32(header + 16),
+        .missing_blocks = sys_get_le32(header + 4),
+      };
+      if (candidate.info.id == 0 || candidate.info.segment_id == 0 ||
+          (payload == 0 && !(candidate.info.flags & RECORD_END))) {
+        atomic_set(&audio_loss, 1);
+        candidate.info.id = 0;
+        continue;
+      }
+      if (past_cursor && (id == 0 || candidate.info.id == id)) {
+        ret = complete_metadata(&candidate);
+        if (ret == 0) {
+          *segment = candidate;
+          return 0;
+        }
+        if (ret != -EBADMSG) {
+          return ret;
+        }
+        atomic_set(&audio_loss, 1);
+      }
+      past_cursor |= candidate.info.id == after;
+      candidate.info.id = 0;
+      continue;
+    }
+
+    uint64_t stored_id = header_length == SEGMENT_HEADER_SIZE ? sys_get_le64(header + 8) : 0;
     if ((header[0] & RECORD_BEGIN) != 0) {
       candidate = (struct stored_segment){.first = entry};
       if (header_length == LEGACY_HEADER_SIZE) {
@@ -440,7 +540,7 @@ static int find_segment(uint64_t id, uint64_t after, struct stored_segment *segm
       candidate.info.id = stored_id;
     }
     if (candidate.info.id == 0 ||
-        (header_length == HEADER_SIZE &&
+        (header_length == SEGMENT_HEADER_SIZE &&
          (candidate.info.id != stored_id || sys_get_le32(header + 20) != candidate.info.length)) ||
         (header_length == LEGACY_HEADER_SIZE && (candidate.info.id & BIT64(63)) != 0)) {
       candidate.info.id = 0;
@@ -454,12 +554,21 @@ static int find_segment(uint64_t id, uint64_t after, struct stored_segment *segm
     if (candidate.info.length != 0 && past_cursor &&
         (id == 0 || candidate.info.id == id)) {
       candidate.last = entry;
+      candidate.info.segment_id = candidate.info.id;
+      candidate.info.flags = RECORD_BEGIN | RECORD_END;
       candidate.info.missing_blocks = sys_get_le32(header + 4);
-      if (header_length == HEADER_SIZE) {
+      if (header_length == SEGMENT_HEADER_SIZE) {
         candidate.info.crc = sys_get_le32(header + 16);
       }
-      *segment = candidate;
-      return 0;
+      ret = complete_metadata(&candidate);
+      if (ret == 0) {
+        *segment = candidate;
+        return 0;
+      }
+      if (ret != -EBADMSG) {
+        return ret;
+      }
+      atomic_set(&audio_loss, 1);
     }
     past_cursor |= candidate.info.id == after;
     candidate.info.id = 0;
@@ -470,9 +579,7 @@ static int find_segment(uint64_t id, uint64_t after, struct stored_segment *segm
 
 static int complete_metadata(struct stored_segment *segment)
 {
-  if ((segment->info.id & BIT64(63)) != 0) {
-    return record_tag(&segment->last, &segment->end_tag);
-  }
+  uint32_t recorded_crc = segment->info.crc;
   struct fcb_entry entry = segment->first;
   uint32_t crc = 0;
   while (true) {
@@ -486,6 +593,11 @@ static int complete_metadata(struct stored_segment *segment)
       return ret;
     }
     if (entry_offset(&entry) == entry_offset(&segment->last)) {
+      if (header_length > LEGACY_HEADER_SIZE && recorded_crc != crc) {
+        LOG_WRN("Segment %llu CRC differs: record %08x, flash %08x",
+                (unsigned long long)segment->info.id, recorded_crc, crc);
+        return -EBADMSG;
+      }
       segment->info.crc = crc;
       return record_tag(&entry, &segment->end_tag);
     }
@@ -504,9 +616,6 @@ static int select_segment(uint64_t id, uint64_t after)
   struct stored_segment segment;
   int ret = atomic_get(&initialized) ? find_segment(id, after, &segment) : -ENODEV;
   if (ret == 0) {
-    ret = complete_metadata(&segment);
-  }
-  if (ret == 0) {
     selected = segment;
     read_entry = segment.first;
     read_entry_offset = 0;
@@ -517,9 +626,30 @@ static int select_segment(uint64_t id, uint64_t after)
 int audio_storage_next(uint64_t after, struct audio_storage_segment *segment)
 {
   k_mutex_lock(&flash_lock, K_FOREVER);
+  if (after == 0 && volatile_block.id != 0) {
+    *segment = volatile_block;
+    k_mutex_unlock(&flash_lock);
+    return 0;
+  }
   int ret = select_segment(0, after);
   if (ret == 0) {
     *segment = selected.info;
+  }
+  k_mutex_unlock(&flash_lock);
+  return ret;
+}
+
+int audio_storage_get(uint64_t id, struct audio_storage_segment *segment)
+{
+  k_mutex_lock(&flash_lock, K_FOREVER);
+  int ret = 0;
+  if (id != 0 && id == volatile_block.id) {
+    *segment = volatile_block;
+  } else {
+    ret = id != 0 ? select_segment(id, 0) : -EINVAL;
+    if (ret == 0) {
+      *segment = selected.info;
+    }
   }
   k_mutex_unlock(&flash_lock);
   return ret;
@@ -572,9 +702,18 @@ int audio_storage_read(uint64_t id, uint32_t offset, uint8_t *data, size_t lengt
     return -EINVAL;
   }
   k_mutex_lock(&flash_lock, K_FOREVER);
-  int ret = select_segment(id, 0);
-  if (ret == 0) {
-    ret = read_selected(offset, data, length);
+  int ret = 0;
+  if (id == volatile_block.id) {
+    if (offset > volatile_block.length || length > volatile_block.length - offset) {
+      ret = -ERANGE;
+    } else {
+      memcpy(data, volatile_payload + offset, length);
+    }
+  } else {
+    ret = select_segment(id, 0);
+    if (ret == 0) {
+      ret = read_selected(offset, data, length);
+    }
   }
   k_mutex_unlock(&flash_lock);
   return ret;
@@ -613,7 +752,16 @@ int audio_storage_ack(uint64_t id, uint32_t crc)
   }
   k_mutex_lock(&flash_lock, K_FOREVER);
   int ret;
-  if (acknowledged.id == id) {
+  if (volatile_block.id == id) {
+    ret = volatile_block.crc == crc ? 0 : -EBADMSG;
+    if (ret == 0) {
+      volatile_ack_id = id;
+      volatile_ack_crc = crc;
+      volatile_block.id = 0;
+    }
+  } else if (volatile_ack_id == id) {
+    ret = volatile_ack_crc == crc ? 0 : -EBADMSG;
+  } else if (acknowledged.id == id) {
     ret = acknowledged.crc == crc ? 0 : -EBADMSG;
   } else {
     ret = select_segment(0, 0);

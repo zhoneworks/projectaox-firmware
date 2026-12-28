@@ -8,7 +8,6 @@ target_include_directories(app PRIVATE src)
 target_sources(app PRIVATE src/main.c
     src/app_control.c
     src/indicators.c
-    src/usb_recovery.c
     src/audio/audio_capture.c
     src/audio/audio_encoder.c
     src/audio/audio_pipeline.c
@@ -16,7 +15,7 @@ target_sources(app PRIVATE src/main.c
     src/audio/voice_segment.c
     src/ble/ble_peripheral.c
     src/ble/audio_sync.c
-    src/ble/owner.c
+    src/ble/pairing_button.c
     src/ble/gatt_maintenance.c
     src/ble/gatt_recording.c
     src/ble/gatt_settings.c

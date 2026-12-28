@@ -28,6 +28,7 @@
             "binaryDir": "${sourceDir}/build_release",
             "cacheVariables": {
                 "BOARD": "xiao_ble/nrf52840/sense",
+                "EXTRA_CONF_FILE": "release.conf",
                 "CONF_FILE": "prj.conf",
                 "DTC_OVERLAY_FILE": "xiao_ble_nrf52840_sense.overlay",
                 "DEBUG_THREAD_INFO": false,
