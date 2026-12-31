@@ -1,42 +1,29 @@
 #include "vad.h"
+#include "audio_format.h"
 #include <errno.h>
 #include <fvad.h>
 
-static Fvad *vad_inst;
+static Fvad *vad;
 
 int vad_init(void)
 {
-    if (vad_inst != NULL)
-    {
-        return 0;
-    }
-    Fvad *vad = fvad_new();
-    if (vad == NULL)
-    {
-        return -ENOMEM;
-    }
-    int ret = fvad_set_sample_rate(vad, 16000);
-    if (ret < 0)
-    {
-        fvad_free(vad);
-        return -EINVAL;
-    }
-    ret = fvad_set_mode(vad, 2);
-    if (ret < 0)
-    {
-        fvad_free(vad);
-        return -EINVAL;
-    }
-    vad_inst = vad;
-    return 0;
+  if (!vad) {
+    vad = fvad_new();
+  }
+  return vad ? 0 : -ENOMEM;
 }
 
-int vad_process_frame(const int16_t *samples, size_t sample_count)
+int vad_reset(void)
 {
-    if (vad_inst == NULL)
-    {
-        return -ENODEV;
-    }
+  if (!vad) {
+    return -ENODEV;
+  }
+  fvad_reset(vad);
+  int ret = fvad_set_sample_rate(vad, PCM_RATE_HZ);
+  return ret == 0 ? fvad_set_mode(vad, 2) : ret;
+}
 
-    return fvad_process(vad_inst, samples, sample_count);
+int vad_process_frame(const int16_t *samples, size_t count)
+{
+  return vad ? fvad_process(vad, samples, count) : -ENODEV;
 }

@@ -8,9 +8,11 @@
 #define PROJECTAOX_UUID_BYTES(value) \
   BT_UUID_128_ENCODE(value, 0x75c9, 0x4db5, 0x9f18, 0x6dddfc58098a)
 #define PROJECTAOX_UUID(value) BT_UUID_DECLARE_128(PROJECTAOX_UUID_BYTES(value))
-#define PROJECTAOX_SYNC_EVENT PROJECTAOX_UUID(0x61d5e845)
-#define PROJECTAOX_SYNC_DATA PROJECTAOX_UUID(0x61d5e846)
-#define PROJECTAOX_STATUS_UUID PROJECTAOX_UUID_BYTES(0x61d5e811)
+#define PROJECTAOX_DISCOVERY_UUID PROJECTAOX_UUID_BYTES(0x61d5e801)
+#define GATT_CONTROL_RESULT(id) \
+  BT_GATT_CHARACTERISTIC(PROJECTAOX_UUID(id), BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, \
+                         NULL, NULL, NULL), \
+  BT_GATT_CCC(NULL, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT)
 
 enum storage_status {
   STORAGE_INITIALIZING = 0,
@@ -23,25 +25,21 @@ enum storage_status {
 /* Publish the storage initialization state for GATT reads. */
 void gatt_status_set_storage(enum storage_status status);
 
-/* Load persisted device settings and apply the indicator preference. */
-int gatt_settings_init(void);
-
-/* Return whether listening should start when the board boots. */
-bool gatt_settings_auto_listen(void);
-
-/* Apply the saved device name or generate the initial name. */
-int gatt_settings_apply_name(void);
-
-/* Remove persistent user settings before a factory reboot. */
-int gatt_settings_reset(void);
-
 struct bt_conn;
 
-/* Check that the client subscribed to both recording notifications. */
+#define GATT_RESULT_PREPARED 1
+bool gatt_control_subscribed(struct bt_conn *conn, const struct bt_uuid *uuid);
+int gatt_send_control_result(struct bt_conn *conn, const struct bt_uuid *uuid,
+                             uint16_t request_id, uint8_t operation, int status);
+int gatt_send_system_prepared(struct bt_conn *conn, uint16_t request_id, uint8_t operation);
+int gatt_notify_owner(const struct bt_uuid *uuid, const void *value, uint16_t length);
+void gatt_listening_changed(bool active);
+void gatt_recording_changed(bool active);
+
+/* Check that the client subscribed to the Sync Stream. */
 bool gatt_recording_sync_ready(struct bt_conn *conn);
 
 /* Send an audio synchronization notification to a connected subscriber. */
-int gatt_recording_notify_sync(struct bt_conn *conn, const struct bt_uuid *uuid,
-                               const void *data, uint16_t length);
+int gatt_recording_notify_sync(struct bt_conn *conn, const void *data, uint16_t length);
 
 #endif

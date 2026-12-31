@@ -1,3 +1,4 @@
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 /* For more help, browse the devicetree documentation at https://docs.zephyrproject.org/latest/build/dts/index.html
  * You can also visit the nRF DeviceTree extension documentation at https://docs.nordicsemi.com/bundle/nrf-connect-vscode/page/guides/ncs_configure_app.html#devicetree-support-in-the-extension
  */
@@ -7,7 +8,7 @@
 };
 
 &{/msm261d3526hicpm-c-en} {
-	regulator-always-on;
+    startup-delay-us = <20000>;
 };
 
 &p25q16h {
@@ -17,14 +18,20 @@
 		compatible = "fixed-partitions";
 
 		audio_partition: partition@0 {
-			reg = <0x0 0x200000>;
+			reg = <0x0 0x1f8000>;
 			label = "audio-storage";
 		};
+
+    audio_metadata: partition@1f8000 {
+      reg = <0x1f8000 0x8000>;
+      label = "audio-metadata";
+    };
 	};
 };
 /
 {
   aliases {
+    mic-power = &{/msm261d3526hicpm-c-en};
     pairing-button = &pairing_button;
   };
 
@@ -33,7 +40,12 @@
 
     pairing_button: pairing_button_0 {
       gpios = <&xiao_d 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+      zephyr,code = <INPUT_KEY_0>;
       label = "Bluetooth pairing recovery";
     };
   };
+};
+
+&adc {
+    status = "okay";
 };

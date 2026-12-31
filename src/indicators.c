@@ -35,7 +35,8 @@ static const struct gpio_dt_spec red_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpio
 static const struct gpio_dt_spec green_led = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
 static const struct gpio_dt_spec blue_led = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
 static atomic_t state;
-static bool ready;
+static atomic_t fault;
+static bool indicators_ready;
 
 static void refresh_indicators(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(indicator_work, refresh_indicators);
@@ -48,6 +49,12 @@ static void refresh_indicators(struct k_work *work)
   static bool reset_phase;
   static int64_t next_reset_toggle;
   static bool previous_reset;
+  if (atomic_get(&fault)) {
+    gpio_pin_set_dt(&red_led, 1);
+    gpio_pin_set_dt(&green_led, 0);
+    gpio_pin_set_dt(&blue_led, 0);
+    return;
+  }
   atomic_val_t flags = atomic_get(&state);
   bool enabled = (flags & BIT(INDICATORS_ENABLED)) != 0;
   bool reset = enabled && (flags & BIT(FACTORY_RESET_ACTIVE)) != 0;
@@ -111,7 +118,7 @@ int indicators_init(void)
   if (ret == 0) {
     ret = gpio_pin_configure_dt(&blue_led, GPIO_OUTPUT_INACTIVE);
   }
-  ready = ret == 0;
+  indicators_ready = ret == 0;
   return ret;
 }
 
@@ -119,14 +126,24 @@ static void set_flag(enum indicator_flag flag, bool value)
 {
   bool previous = value ? atomic_test_and_set_bit(&state, flag)
                         : atomic_test_and_clear_bit(&state, flag);
-  if (ready && previous != value) {
+  if (indicators_ready && previous != value) {
+    k_work_reschedule(&indicator_work, K_NO_WAIT);
+  }
+}
+
+void indicators_set_fault(bool active)
+{
+  atomic_set(&fault, active);
+  if (indicators_ready) {
     k_work_reschedule(&indicator_work, K_NO_WAIT);
   }
 }
 
 void indicators_power_off(void)
 {
-  if (ready) {
+  if (indicators_ready) {
+    struct k_work_sync sync;
+    k_work_cancel_delayable_sync(&indicator_work, &sync);
     gpio_pin_set_dt(&red_led, 0);
     gpio_pin_set_dt(&green_led, 0);
     gpio_pin_set_dt(&blue_led, 0);
@@ -138,9 +155,13 @@ void indicators_set_enabled(bool enabled)
   set_flag(INDICATORS_ENABLED, enabled);
 }
 
-void indicators_set_ble_state(bool bonded, bool connected)
+void indicators_set_ble_bonded(bool bonded)
 {
   set_flag(BLE_BONDED, bonded);
+}
+
+void indicators_set_ble_connected(bool connected)
+{
   set_flag(BLE_CONNECTED, connected);
 }
 

@@ -1,8 +1,13 @@
 #include "audio_sync.h"
+#include "boot_clock.h"
+#include "fault_recovery.h"
+#include "ble_peripheral.h"
 #include "gatt_services.h"
+#include "app_control.h"
 #include "storage/audio_storage.h"
 
 #include <errno.h>
+#include <zephyr/bluetooth/att.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/kernel.h>
@@ -12,29 +17,45 @@
 
 LOG_MODULE_REGISTER(audio_sync);
 
-#define SYNC_ACK 0x03
-#define SYNC_NACK 0x04
-#define SYNC_STORAGE_FLAGS 0x80
-#define SYNC_SEGMENT 0x81
-#define SYNC_ACK_RESULT 0x82
-#define SYNC_TRANSFER_RESULT 0x83
-#define SYNC_BLOCK_POSITION 0x84
-#define SYNC_BLOCK_TIME 0x85
-#define SYNC_CLOCK 0x86
-#define MAX_DATA_NOTIFY_BYTES 244U
-#define DATA_HEADER_BYTES 4U
+#define SYNC_START 1
+#define SYNC_DATA 2
+#define SYNC_END 3
+#define SYNC_ACK 4
+#define SYNC_NACK 5
+#define DATA_HEADER 11U
+#define NOTIFY_CAPACITY MIN(CONFIG_BT_L2CAP_TX_MTU - 3, BT_ATT_MAX_ATTRIBUTE_LEN)
+#define RESPONSE_TIMEOUT_MS 20000
+#define MAX_ATTEMPTS 3
 
-struct sync_ack {
+BUILD_ASSERT(NOTIFY_CAPACITY >= 17);
+
+struct sync_response {
   struct bt_conn *conn;
-  atomic_val_t session;
   uint64_t id;
   uint32_t crc;
-  bool nack;
+  bool accepted;
 };
 
-K_MSGQ_DEFINE(sync_acks, sizeof(struct sync_ack), 4, 4);
+struct sync_transaction {
+  struct bt_conn *conn;
+  struct audio_storage_record record;
+  uint64_t id;
+  int64_t deadline;
+  uint32_t crc;
+  uint16_t offset;
+  uint8_t attempts;
+  bool started;
+  bool waiting;
+  bool accepted;
+  bool retry_requested;
+};
+
+K_MSGQ_DEFINE(responses, sizeof(struct sync_response), 4, 4);
 K_SEM_DEFINE(sync_pending, 0, 1);
-static atomic_t session_generation;
+static atomic_t permission_events;
+static atomic_t pause_generation;
+static atomic_t idle_generation;
+K_SEM_DEFINE(sync_idle, 0, 1);
 
 void audio_sync_signal_pending(void)
 {
@@ -43,297 +64,282 @@ void audio_sync_signal_pending(void)
 
 void audio_sync_subscription_changed(void)
 {
-  atomic_inc(&session_generation);
+  atomic_inc(&permission_events);
   audio_sync_signal_pending();
 }
 
-static void sync_disconnected(struct bt_conn *conn, uint8_t reason)
+int audio_sync_quiesce(void)
 {
-  ARG_UNUSED(conn);
-  ARG_UNUSED(reason);
+  /* The coordinator has closed admission. Require a fresh idle acknowledgement. */
+  k_sem_reset(&sync_idle);
+  atomic_inc(&pause_generation);
+  atomic_val_t target = atomic_get(&pause_generation);
   audio_sync_subscription_changed();
-}
-
-static void sync_security_changed(struct bt_conn *conn, bt_security_t level,
-                                  enum bt_security_err error)
-{
-  ARG_UNUSED(conn);
-  if (error == BT_SECURITY_ERR_SUCCESS && level >= BT_SECURITY_L2) {
-    audio_sync_signal_pending();
-  }
-}
-
-BT_CONN_CB_DEFINE(sync_callbacks) = {
-  .disconnected = sync_disconnected,
-  .security_changed = sync_security_changed,
-};
-
-int audio_sync_request(struct bt_conn *conn, const uint8_t *data, size_t length)
-{
-  if (length == 0) {
-    return -EMSGSIZE;
-  }
-  if (data[0] != SYNC_ACK && data[0] != SYNC_NACK) {
-    return -ENOTSUP;
-  }
-  if (length != 13) {
-    return -EMSGSIZE;
-  }
-  uint64_t id = sys_get_le64(data + 1);
-  if (id == 0) {
-    return -EINVAL;
-  }
-  if (!gatt_recording_sync_ready(conn)) {
-    return -ENOTCONN;
-  }
-
-  struct sync_ack ack = {
-    .conn = bt_conn_ref(conn),
-    .session = atomic_get(&session_generation),
-    .id = id,
-    .crc = sys_get_le32(data + 9),
-    .nack = data[0] == SYNC_NACK,
-  };
-  if (k_msgq_put(&sync_acks, &ack, K_NO_WAIT) != 0) {
-    bt_conn_unref(ack.conn);
-    return -EBUSY;
+  k_timepoint_t deadline = sys_timepoint_calc(K_SECONDS(2));
+  while (atomic_get(&idle_generation) != target) {
+    if (k_sem_take(&sync_idle, sys_timepoint_timeout(deadline)) != 0) {
+      return -ETIMEDOUT;
+    }
   }
   return 0;
 }
 
-static void find_subscriber(struct bt_conn *conn, void *user_data)
+int audio_sync_request(struct bt_conn *conn, const uint8_t *data, size_t length)
 {
-  struct bt_conn **subscriber = user_data;
-  struct bt_conn_info info;
-  if (*subscriber == NULL && bt_conn_get_info(conn, &info) == 0 &&
-      info.state == BT_CONN_STATE_CONNECTED && gatt_recording_sync_ready(conn)) {
-    *subscriber = bt_conn_ref(conn);
-  }
-}
-
-static int notify_with_retry(struct bt_conn *conn, atomic_val_t session,
-                             const struct bt_uuid *uuid, const void *data, uint16_t length)
-{
-  for (int attempt = 0; attempt < 20; attempt++) {
-    if (session != atomic_get(&session_generation) || !gatt_recording_sync_ready(conn)) {
-      return -ENOTCONN;
-    }
-    int ret = gatt_recording_notify_sync(conn, uuid, data, length);
-    if (ret != -ENOMEM && ret != -EAGAIN && ret != -ENOBUFS) {
-      return ret;
-    }
-    k_sleep(K_MSEC(10));
-  }
-  return -ETIMEDOUT;
-}
-
-static uint8_t storage_flags(void)
-{
-  return (audio_storage_has_loss() ? BIT(0) : 0) |
-         (audio_storage_high_water() ? BIT(1) : 0);
-}
-
-static int notify_result(struct bt_conn *conn, atomic_val_t session, uint8_t type,
-                         uint64_t id, int result)
-{
-  uint8_t event[13] = {type};
-  sys_put_le64(id, event + 1);
-  sys_put_le32((uint32_t)result, event + 9);
-  return notify_with_retry(conn, session, PROJECTAOX_SYNC_EVENT, event, sizeof(event));
-}
-
-static int notify_clock(struct bt_conn *conn, atomic_val_t session)
-{
-  uint8_t clock[17] = {SYNC_CLOCK};
-  sys_put_le64(audio_storage_boot_id(), clock + 1);
-  sys_put_le64(k_uptime_get(), clock + 9);
-  return notify_with_retry(conn, session, PROJECTAOX_SYNC_EVENT, clock, sizeof(clock));
-}
-
-static int push_segment(struct bt_conn *conn, atomic_val_t session,
-                         const struct audio_storage_segment *segment)
-{
-  uint16_t mtu = bt_gatt_get_mtu(conn);
-  LOG_INF("Audio sync ATT MTU: %u", mtu);
-  if (mtu <= 3 + DATA_HEADER_BYTES) {
+  if (length != 13) {
     return -EMSGSIZE;
   }
-
-  int ret = notify_clock(conn, session);
-  if (ret != 0) {
-    return ret;
+  uint64_t id = sys_get_le64(data + 1);
+  uint32_t crc = sys_get_le32(data + 9);
+  if (id == 0 || (data[0] != SYNC_ACK && data[0] != SYNC_NACK) ||
+      (data[0] == SYNC_NACK && crc != 0)) {
+    return -EINVAL;
   }
-
-  uint8_t metadata[20] = {SYNC_SEGMENT};
-  sys_put_le64(segment->id, metadata + 1);
-  sys_put_le32(segment->length, metadata + 9);
-  sys_put_le32(segment->crc, metadata + 13);
-  sys_put_le16(MIN(segment->missing_blocks, UINT16_MAX), metadata + 17);
-  metadata[19] = storage_flags();
-  ret = notify_with_retry(conn, session, PROJECTAOX_SYNC_EVENT, metadata, sizeof(metadata));
-  if (ret != 0) {
-    return ret;
+  if (app_maintenance_active() || !ble_is_authorized(conn)) {
+    return -EACCES;
   }
-
-  uint8_t position[14] = {SYNC_BLOCK_POSITION};
-  sys_put_le64(segment->segment_id, position + 1);
-  sys_put_le32(segment->segment_offset, position + 9);
-  position[13] = segment->flags;
-  ret = notify_with_retry(conn, session, PROJECTAOX_SYNC_EVENT, position, sizeof(position));
-  if (ret != 0) {
-    return ret;
+  struct sync_response response = {bt_conn_ref(conn), id, crc, data[0] == SYNC_ACK};
+  if (k_msgq_put(&responses, &response, K_NO_WAIT) != 0) {
+    bt_conn_unref(response.conn);
+    return -EBUSY;
   }
-  uint8_t time[17] = {SYNC_BLOCK_TIME};
-  sys_put_le64(segment->boot_id, time + 1);
-  sys_put_le64(segment->segment_start_ms, time + 9);
-  ret = notify_with_retry(conn, session, PROJECTAOX_SYNC_EVENT, time, sizeof(time));
-  if (ret != 0) {
-    return ret;
-  }
-
-  uint16_t limit = MIN(mtu - 3, MAX_DATA_NOTIFY_BYTES) - DATA_HEADER_BYTES;
-  uint8_t packet[MAX_DATA_NOTIFY_BYTES];
-  uint32_t offset = 0;
-  uint32_t sent_crc = 0;
-  while (offset < segment->length) {
-    if (session != atomic_get(&session_generation)) {
-      return -ENOTCONN;
-    }
-    uint16_t count = MIN(limit, segment->length - offset);
-    ret = audio_storage_read(segment->id, offset, packet + DATA_HEADER_BYTES, count);
-    if (ret != 0) {
-      break;
-    }
-    sys_put_le32(offset, packet);
-    ret = notify_with_retry(conn, session, PROJECTAOX_SYNC_DATA, packet, count + DATA_HEADER_BYTES);
-    if (ret != 0) {
-      break;
-    }
-    sent_crc = crc32_ieee_update(sent_crc, packet + DATA_HEADER_BYTES, count);
-    offset += count;
-  }
-  if (ret == 0 && sent_crc != segment->crc) {
-    ret = -EBADMSG;
-  }
-
-  /* The client waits for this completion marker before acknowledging the block. */
-  int notify_ret = notify_result(conn, session, SYNC_TRANSFER_RESULT, segment->id, ret);
-  LOG_INF("Audio payload queued: %u/%u bytes, transfer %d, result notify %d",
-          offset, segment->length, ret, notify_ret);
-  LOG_INF("Audio CRC: queued %08x, stored %08x", sent_crc, segment->crc);
-  return ret == 0 ? notify_ret : ret;
+  audio_sync_signal_pending();
+  return 0;
 }
 
-static void acknowledge(const struct sync_ack *ack, atomic_val_t session,
-                        uint64_t *waiting_id, uint64_t *last_ack_id)
+static void drop_transaction(struct sync_transaction *tx)
 {
-  if (ack->session != session || session != atomic_get(&session_generation) ||
-      !gatt_recording_sync_ready(ack->conn)) {
+  if (tx->conn != NULL) {
+    bt_conn_unref(tx->conn);
+  }
+  *tx = (struct sync_transaction){0};
+}
+
+static uint64_t next_transaction_id(void)
+{
+  static bool initialized;
+  static uint64_t id;
+  if (!initialized) {
+    id = boot_clock_id();
+    initialized = true;
+  }
+  if (++id == 0) {
+    ++id;
+  }
+  return id;
+}
+
+static void restart_transaction(struct sync_transaction *tx)
+{
+  tx->id = next_transaction_id();
+  tx->offset = 0;
+  tx->crc = 0;
+  tx->started = false;
+  tx->waiting = false;
+  tx->accepted = false;
+  tx->retry_requested = false;
+  tx->attempts++;
+}
+
+static int send_record(struct sync_transaction *tx)
+{
+  uint16_t mtu = bt_gatt_get_mtu(tx->conn);
+  if (mtu < 17U + 3U) { /* 17-byte END plus ATT notification header. */
+    return -EMSGSIZE;
+  }
+  uint8_t packet[NOTIFY_CAPACITY];
+  uint16_t limit = MIN(sizeof(packet), mtu - 3) - DATA_HEADER;
+  sys_put_le64(tx->id, packet + 1);
+  if (!tx->started) {
+    packet[0] = SYNC_START;
+    sys_put_le16(tx->record.length, packet + 9);
+    int ret = gatt_recording_notify_sync(tx->conn, packet, 11);
+    if (ret != 0) {
+      return ret;
+    }
+    tx->started = true;
+  }
+  while (tx->offset < tx->record.length) {
+    if (!gatt_recording_sync_ready(tx->conn)) {
+      return -EAGAIN;
+    }
+    uint16_t count = MIN(limit, tx->record.length - tx->offset);
+    int ret = audio_storage_read(tx->record.token, tx->offset, packet + DATA_HEADER, count);
+    if (ret != 0) {
+      return ret;
+    }
+    packet[0] = SYNC_DATA;
+    sys_put_le16(tx->offset, packet + 9);
+    ret = gatt_recording_notify_sync(tx->conn, packet, DATA_HEADER + count);
+    if (ret != 0) {
+      return ret;
+    }
+    tx->crc = crc32_ieee_update(tx->crc, packet + DATA_HEADER, count);
+    tx->offset += count;
+  }
+  packet[0] = SYNC_END;
+  sys_put_le32(tx->crc, packet + 9);
+  sys_put_le32(0, packet + 13);
+  return gatt_recording_notify_sync(tx->conn, packet, 17);
+}
+
+static void report_send_failure(const struct sync_transaction *tx, int error)
+{
+  if (!tx->started || !gatt_recording_sync_ready(tx->conn)) {
     return;
   }
-  int ret = -EINVAL;
-  if (ack->id == *waiting_id || ack->id == *last_ack_id) {
-    ret = audio_storage_ack(ack->id, ack->crc);
-    if (ret == 0) {
-      *last_ack_id = ack->id;
-      if (*waiting_id == ack->id) {
-        *waiting_id = 0;
-      }
-    }
-  }
-  int notify_ret = notify_result(ack->conn, session, SYNC_ACK_RESULT, ack->id, ret);
-  LOG_INF("Audio ACK processed: storage %d, result notify %d", ret, notify_ret);
+  uint8_t end[17] = {SYNC_END};
+  sys_put_le64(tx->id, end + 1);
+  /* Wire result is independent of the RTOS errno namespace. */
+  sys_put_le32(error == -ESTALE ? 1U : error == -ECANCELED ? 2U : 3U, end + 13);
+  (void)gatt_recording_notify_sync(tx->conn, end, sizeof(end));
 }
 
 static void sync_thread(void *p1, void *p2, void *p3)
 {
-  struct k_poll_event events[] = {
-    K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_SEM_AVAILABLE, K_POLL_MODE_NOTIFY_ONLY, &sync_pending),
-    K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_MSGQ_DATA_AVAILABLE, K_POLL_MODE_NOTIFY_ONLY, &sync_acks),
-  };
-  atomic_val_t session = 0;
-  uint64_t waiting_id = 0;
-  uint64_t last_ack_id = 0;
-  uint64_t resend_id = 0;
-  bool retry = false;
+  struct sync_transaction tx = {0};
+  atomic_val_t paused_at = 0;
+  atomic_val_t generation = 0;
+  bool paused = false;
+  uint8_t persistence_attempts = 0;
+  uint8_t send_errors = 0;
+  uint8_t select_errors = 0;
+  int64_t lookup_after = 0;
+  int64_t retry_after = 0;
+  k_timeout_t delay = K_FOREVER;
 
   while (true) {
-    k_poll(events, ARRAY_SIZE(events), retry ? K_SECONDS(1) : K_FOREVER);
-    for (size_t i = 0; i < ARRAY_SIZE(events); i++) {
-      events[i].state = K_POLL_STATE_NOT_READY;
+    k_sem_take(&sync_pending, delay);
+    delay = K_FOREVER;
+    atomic_val_t current = atomic_get(&pause_generation);
+    if (tx.conn != NULL && (generation != current || app_maintenance_active() ||
+                            !ble_is_authorized(tx.conn))) {
+      drop_transaction(&tx);
     }
-    bool storage_changed = k_sem_take(&sync_pending, K_NO_WAIT) == 0;
-    retry = false;
-    atomic_val_t generation = atomic_get(&session_generation);
-    if (session != generation) {
-      session = generation;
-      waiting_id = 0;
-      resend_id = 0;
+    if (generation != current) {
+      generation = current;
+      atomic_set(&idle_generation, generation);
+      k_sem_give(&sync_idle);
     }
-
-    struct sync_ack ack;
-    while (k_msgq_get(&sync_acks, &ack, K_NO_WAIT) == 0) {
-      if (ack.nack) {
-        if (ack.id == waiting_id && ack.session == session &&
-            session == atomic_get(&session_generation) &&
-            gatt_recording_sync_ready(ack.conn)) {
-          resend_id = waiting_id;
-          waiting_id = 0;
+    if (paused && paused_at != atomic_get(&permission_events)) {
+      paused = false;
+    }
+    struct sync_response response;
+    while (k_msgq_get(&responses, &response, K_NO_WAIT) == 0) {
+      if (tx.waiting && !tx.accepted && !tx.retry_requested && tx.conn == response.conn &&
+          tx.id == response.id && ble_is_authorized(response.conn)) {
+        if (response.accepted && response.crc == tx.crc) {
+          tx.accepted = true;
+          persistence_attempts = 0;
+        } else if (!response.accepted) {
+          tx.retry_requested = true;
         }
-      } else {
-        if (ack.id == resend_id && ack.session == session) {
-          waiting_id = resend_id;
-          resend_id = 0;
-        }
-        acknowledge(&ack, session, &waiting_id, &last_ack_id);
       }
-      bt_conn_unref(ack.conn);
+      bt_conn_unref(response.conn);
     }
-
-    struct bt_conn *subscriber = NULL;
-    bt_conn_foreach(BT_CONN_TYPE_LE, find_subscriber, &subscriber);
-    if (subscriber == NULL) {
+    if (paused || app_maintenance_active() || generation != atomic_get(&pause_generation)) {
       continue;
     }
-
-    if (storage_changed) {
-      uint8_t event[] = {SYNC_STORAGE_FLAGS, storage_flags()};
-      notify_with_retry(subscriber, session, PROJECTAOX_SYNC_EVENT, event, sizeof(event));
-      notify_clock(subscriber, session);
-
-      if (waiting_id != 0) {
-        uint8_t unused;
-        int ret = audio_storage_read(waiting_id, 0, &unused, 0);
-        if (ret == -ENOENT || ret == -ENODEV) {
-          notify_result(subscriber, session, SYNC_TRANSFER_RESULT, waiting_id, ret);
-          waiting_id = 0;
+    /* PCM commits also wake this thread. Preserve the backoff even under load. */
+    if (tx.conn != NULL && retry_after > k_uptime_get()) {
+      delay = K_MSEC(MAX(0LL, retry_after - k_uptime_get()));
+      continue;
+    }
+    retry_after = 0;
+    if (tx.accepted) {
+      int ret = audio_storage_ack(tx.record.token);
+      if (ret != 0 && ret != -ESTALE && ret != -ECANCELED) {
+        LOG_WRN("Recording cursor not confirmed: %d", ret);
+        if (++persistence_attempts < MAX_ATTEMPTS) {
+          retry_after = k_uptime_get() + 1000;
+          delay = K_SECONDS(1);
+          continue;
         }
+        fault_report(FAULT_SYNC, ret);
+        paused = true;
+        paused_at = atomic_get(&permission_events);
+      }
+      drop_transaction(&tx);
+      if (paused) {
+        continue;
       }
     }
-
-    if (waiting_id == 0) {
-      struct audio_storage_segment segment;
-      int lookup = resend_id ? audio_storage_get(resend_id, &segment)
-                             : audio_storage_next(0, &segment);
-      if (lookup == 0) {
-        LOG_INF("Sending audio segment, %u bytes", segment.length);
-        int ret = push_segment(subscriber, session, &segment);
-        if (ret != 0) {
-          LOG_WRN("Audio segment transfer stopped: %d", ret);
+    if (tx.waiting) {
+      int64_t remaining = tx.deadline - k_uptime_get();
+      if (!tx.retry_requested && remaining > 0) {
+        delay = K_MSEC(remaining);
+        continue;
+      }
+      if (!gatt_recording_sync_ready(tx.conn)) {
+        continue;
+      }
+      if (tx.attempts >= MAX_ATTEMPTS) {
+        drop_transaction(&tx);
+        paused = true;
+        paused_at = atomic_get(&permission_events);
+        LOG_WRN("Sync paused after response retries");
+        continue;
+      }
+      restart_transaction(&tx);
+    }
+    if (tx.conn == NULL) {
+      int64_t remaining = lookup_after - k_uptime_get();
+      if (remaining > 0) {
+        delay = K_MSEC(remaining);
+        continue;
+      }
+      struct bt_conn *conn = ble_authorized_connection_ref();
+      if (conn == NULL) {
+        continue;
+      }
+      int ret = gatt_recording_sync_ready(conn) ? audio_storage_next(&tx.record) : -EAGAIN;
+      if (ret != 0) {
+        bt_conn_unref(conn);
+        if (ret == -ENOENT || ret == -EAGAIN || ret == -ENODEV) {
+          select_errors = 0;
+        } else if (++select_errors < MAX_ATTEMPTS) {
+          lookup_after = k_uptime_get() + 1000;
+          delay = K_SECONDS(1);
+        } else {
+          LOG_WRN("Pending recording lookup paused: %d", ret);
+          select_errors = 0;
+          paused = true;
+          paused_at = atomic_get(&permission_events);
+          fault_report(FAULT_SYNC, ret);
         }
-        if (ret == 0) {
-          waiting_id = segment.id;
-          resend_id = 0;
-        } else if (ret == -ENOENT || ret == -ETIMEDOUT || ret == -EBADMSG) {
-          retry = true;
-        }
-      } else if (resend_id != 0) {
-        notify_result(subscriber, session, SYNC_TRANSFER_RESULT, resend_id, lookup);
-        resend_id = 0;
-        retry = true;
+        continue;
+      }
+      tx.conn = conn;
+      select_errors = 0;
+      send_errors = 0;
+      restart_transaction(&tx);
+    }
+    if (!gatt_recording_sync_ready(tx.conn)) {
+      continue;
+    }
+    int ret = send_record(&tx);
+    if (ret == 0) {
+      send_errors = 0;
+      tx.waiting = true;
+      tx.deadline = k_uptime_get() + RESPONSE_TIMEOUT_MS;
+      delay = K_MSEC(RESPONSE_TIMEOUT_MS);
+    } else if (ret == -ESTALE || ret == -ECANCELED) {
+      report_send_failure(&tx, ret);
+      drop_transaction(&tx);
+      delay = K_NO_WAIT;
+    } else if (gatt_recording_sync_ready(tx.conn)) {
+      LOG_WRN("Sync send interrupted: %d", ret);
+      if (++send_errors < MAX_ATTEMPTS) {
+        retry_after = k_uptime_get() + 1000;
+        delay = K_SECONDS(1);
+      } else {
+        report_send_failure(&tx, ret);
+        fault_report(FAULT_SYNC, ret);
+        drop_transaction(&tx);
+        paused = true;
+        paused_at = atomic_get(&permission_events);
       }
     }
-    bt_conn_unref(subscriber);
   }
 }
 

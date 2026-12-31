@@ -3,28 +3,25 @@
 
 #include <stdbool.h>
 
-/* Start the device services and apply the boot listening preference. */
+#include <zephyr/kernel.h>
+
+struct bt_conn;
+extern struct k_work_q app_queue;
+
+enum maintenance_operation {
+  FORMAT_STORAGE = 1,
+  FACTORY_RESET = 2,
+  POWER_OFF = 3,
+  REPAIR,
+  PAIRING_TIMEOUT_OFF,
+};
+
 void app_start(void);
-
-/* Start or stop listening with storage and maintenance checks. */
-int app_set_listening(bool enable);
-
-/* Erase and reinitialize recording storage while listening is stopped. */
-int app_format_storage(void);
-
-/* Stop listening and clear recordings and the bond before re-pairing. */
-int app_prepare_repair(void);
-
-/* Clear recordings and persistent settings before the caller reboots. */
-int app_factory_reset(void);
-
-/* Start the shutdown timer once unbonded advertising begins. */
-void app_pairing_wait_started(void);
-
-/* Cancel unbonded shutdown and apply the listening preference to a new bond. */
+atomic_val_t app_control_generation(void);
+int app_set_listening(bool enable, atomic_val_t generation);
+bool app_maintenance_active(void);
+int app_request_maintenance(enum maintenance_operation operation, struct bt_conn *conn, uint16_t request_id);
+void app_advertising_started(bool pairable);
 void app_pairing_completed(void);
-
-/* Finish pending recording and enter System OFF while retaining settings. */
-int app_power_off(void);
 
 #endif

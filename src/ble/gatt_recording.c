@@ -1,10 +1,7 @@
 #include "gatt_services.h"
-#include "pairing_button.h"
-
+#include "ble_peripheral.h"
 #include "app_control.h"
-#include "audio_sync.h"
-
-#include <errno.h>
+#include "audio/audio_capture.h"
 
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
@@ -13,28 +10,59 @@
 
 struct listen_request {
   struct bt_conn *conn;
+  uint16_t id;
   uint8_t enable;
+  atomic_val_t generation;
 };
 
-K_MSGQ_DEFINE(listen_requests, sizeof(struct listen_request), 1, 4);
+K_MSGQ_DEFINE(listen_requests, sizeof(struct listen_request), 4, sizeof(void *));
+static atomic_t recording;
+
+static ssize_t read_listening(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                              void *buf, uint16_t len, uint16_t offset)
+{
+  if (!ble_is_authorized(conn)) {
+    return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+  }
+  uint8_t value = audio_capture_is_active();
+  return bt_gatt_attr_read(conn, attr, buf, len, offset, &value, sizeof(value));
+}
+
+static ssize_t read_recording(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                              void *buf, uint16_t len, uint16_t offset)
+{
+  if (!ble_is_authorized(conn)) {
+    return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+  }
+  uint8_t value = atomic_get(&recording);
+  return bt_gatt_attr_read(conn, attr, buf, len, offset, &value, sizeof(value));
+}
 
 static ssize_t write_listening(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
-  if (!pairing_button_is_authorized(conn)) {
+  if (!ble_is_authorized(conn)) {
     return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
   }
   if (offset != 0) {
     return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
   }
-  if (len != 1) {
+  if (len != 3) {
     return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
   }
-  const uint8_t enable = *(const uint8_t *)buf;
-  if (enable > 1) {
+  const uint8_t *data = buf;
+  uint16_t id = sys_get_le16(data);
+  if (id == 0 || data[2] > 1) {
     return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
   }
-  struct listen_request request = {.conn = bt_conn_ref(conn), .enable = enable};
+  if (!gatt_control_subscribed(conn, PROJECTAOX_UUID(0x61d5e843))) {
+    return BT_GATT_ERR(BT_ATT_ERR_CCC_IMPROPER_CONF);
+  }
+  atomic_val_t generation = app_control_generation();
+  if (app_maintenance_active()) {
+    return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+  }
+  struct listen_request request = {bt_conn_ref(conn), id, data[2], generation};
   if (k_msgq_put(&listen_requests, &request, K_NO_WAIT) != 0) {
     bt_conn_unref(request.conn);
     return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
@@ -42,79 +70,38 @@ static ssize_t write_listening(struct bt_conn *conn, const struct bt_gatt_attr *
   return len;
 }
 
-static ssize_t write_sync(struct bt_conn *conn, const struct bt_gatt_attr *attr,
-                          const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
-{
-  if (!pairing_button_is_authorized(conn)) {
-    return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
-  }
-  if (offset != 0) {
-    return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
-  }
-  switch (audio_sync_request(conn, buf, len)) {
-  case 0:
-    return len;
-  case -EMSGSIZE:
-    return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
-  case -EINVAL:
-    return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
-  case -ENOTCONN:
-    return BT_GATT_ERR(BT_ATT_ERR_CCC_IMPROPER_CONF);
-  case -ENOTSUP:
-    return BT_GATT_ERR(BT_ATT_ERR_NOT_SUPPORTED);
-  default:
-    return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
-  }
-}
-
-static void sync_subscription_changed(const struct bt_gatt_attr *attr, uint16_t value)
-{
-  ARG_UNUSED(attr);
-  ARG_UNUSED(value);
-  audio_sync_subscription_changed();
-}
-
 BT_GATT_SERVICE_DEFINE(projectaox_recording,
   BT_GATT_PRIMARY_SERVICE(PROJECTAOX_UUID(0x61d5e841)),
-  BT_GATT_CHARACTERISTIC(PROJECTAOX_UUID(0x61d5e842), BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
-                         NULL, write_listening, NULL),
-  BT_GATT_CHARACTERISTIC(PROJECTAOX_UUID(0x61d5e843), BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE,
-                         NULL, NULL, NULL),
-  BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
-  BT_GATT_CHARACTERISTIC(PROJECTAOX_UUID(0x61d5e844), BT_GATT_CHRC_WRITE, BT_GATT_PERM_WRITE,
-                         NULL, write_sync, NULL),
-  BT_GATT_CHARACTERISTIC(PROJECTAOX_SYNC_EVENT, BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE,
-                         NULL, NULL, NULL),
-  BT_GATT_CCC(sync_subscription_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
-  BT_GATT_CHARACTERISTIC(PROJECTAOX_SYNC_DATA, BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE,
-                         NULL, NULL, NULL),
-  BT_GATT_CCC(sync_subscription_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE)
+  BT_GATT_CHARACTERISTIC(PROJECTAOX_UUID(0x61d5e842),
+                         BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE | BT_GATT_CHRC_NOTIFY,
+                         BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,
+                         read_listening, write_listening, NULL),
+  BT_GATT_CCC(NULL, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+  BT_GATT_CHARACTERISTIC(PROJECTAOX_UUID(0x61d5e847), BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+                         BT_GATT_PERM_READ_ENCRYPT, read_recording, NULL, NULL),
+  BT_GATT_CCC(NULL, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+  GATT_CONTROL_RESULT(0x61d5e843)
 );
 
-static const struct bt_gatt_attr *find_sync_attribute(const struct bt_uuid *uuid)
+void gatt_listening_changed(bool active)
 {
-  return bt_gatt_find_by_uuid(projectaox_recording.attrs, projectaox_recording.attr_count, uuid);
+  uint8_t value = active;
+  (void)gatt_notify_owner(PROJECTAOX_UUID(0x61d5e842), &value, sizeof(value));
 }
 
-bool gatt_recording_sync_ready(struct bt_conn *conn)
+static void notify_recording(struct k_work *work)
 {
-  const struct bt_gatt_attr *event = find_sync_attribute(PROJECTAOX_SYNC_EVENT);
-  const struct bt_gatt_attr *data = find_sync_attribute(PROJECTAOX_SYNC_DATA);
-  return pairing_button_is_authorized(conn) && event != NULL && data != NULL &&
-         bt_gatt_is_subscribed(conn, event, BT_GATT_CCC_NOTIFY) &&
-         bt_gatt_is_subscribed(conn, data, BT_GATT_CCC_NOTIFY);
+  uint8_t value = atomic_get(&recording);
+  (void)gatt_notify_owner(PROJECTAOX_UUID(0x61d5e847), &value, sizeof(value));
 }
 
-int gatt_recording_notify_sync(struct bt_conn *conn, const struct bt_uuid *uuid,
-                               const void *data, uint16_t length)
+K_WORK_DEFINE(recording_notification, notify_recording);
+
+void gatt_recording_changed(bool active)
 {
-  const struct bt_gatt_attr *attr = find_sync_attribute(uuid);
-  if (attr == NULL ||
-      (conn != NULL && (!pairing_button_is_authorized(conn) ||
-                        !bt_gatt_is_subscribed(conn, attr, BT_GATT_CCC_NOTIFY)))) {
-    return -ENOTCONN;
+  if (atomic_set(&recording, active) != active) {
+    k_work_submit(&recording_notification);
   }
-  return bt_gatt_notify(conn, attr, data, length);
 }
 
 static void listen_worker(void *p1, void *p2, void *p3)
@@ -122,11 +109,11 @@ static void listen_worker(void *p1, void *p2, void *p3)
   struct listen_request request;
   while (true) {
     k_msgq_get(&listen_requests, &request, K_FOREVER);
-    int ret = pairing_button_is_authorized(request.conn) ? app_set_listening(request.enable != 0) : -EACCES;
-    uint8_t result[5] = {request.enable};
-    sys_put_le32((uint32_t)ret, result + 1);
-    bt_gatt_notify_uuid(request.conn, PROJECTAOX_UUID(0x61d5e843), projectaox_recording.attrs,
-                        result, sizeof(result));
+    int ret = -EACCES;
+    if (ble_is_authorized(request.conn)) {
+      ret = app_set_listening(request.enable != 0, request.generation);
+    }
+    (void)gatt_send_control_result(request.conn, PROJECTAOX_UUID(0x61d5e843), request.id, 1, ret);
     bt_conn_unref(request.conn);
   }
 }

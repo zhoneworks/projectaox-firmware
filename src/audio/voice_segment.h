@@ -18,7 +18,7 @@ struct voice_segment_sink {
 /* Called by the capture thread. Sink callbacks run synchronously.
  * PCM passed to frame() is valid only during that callback.
  */
-void voice_segment_process(const int16_t *samples, size_t sample_count,
+int voice_segment_process(const int16_t *samples, size_t sample_count,
                            const struct voice_segment_sink *sink);
 
 /* Close any open segment and discard pre-roll after capture stops. */
